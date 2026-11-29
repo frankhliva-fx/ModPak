@@ -77,6 +77,18 @@ type Config(reader: ConfigReader) =
         with get () = reader.GetInt([ "MainWindow" ], [ "Height"; "height" ], 720)
         and set (value: int) = reader.SetInt("MainWindow", "Height", value)
 
+    /// Explorer share of the two panes, in percent. The rest belongs to Package.
+    member self.ExplorerShare
+        with get () =
+            let value = reader.GetInt([ "MainWindow" ], [ "ExplorerShare"; "explorer-share" ], 45)
+            if value < 20 || value > 80 then 45 else value
+        and set (value: int) =
+            let stored =
+                if value < 20 then 20
+                elif value > 80 then 80
+                else value
+            reader.SetInt("MainWindow", "ExplorerShare", stored)
+
     /// Drop manifest and module drafts left in older settings files.
     member self.ForgetPackageForms() =
         let removed =

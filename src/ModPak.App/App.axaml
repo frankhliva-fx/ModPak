@@ -140,6 +140,13 @@
             <Setter Property="HorizontalAlignment" Value="Center" />
             <Setter Property="Foreground" Value="#D8CEC4" />
         </Style>
+        <Style Selector="GridSplitter.pane-split">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="ResizeDirection" Value="Columns" />
+        </Style>
+        <Style Selector="GridSplitter.pane-split:pointerover">
+            <Setter Property="Background" Value="#3F3731" />
+        </Style>
         <Style Selector="Border.card">
             <Setter Property="Background" Value="#1C1815" />
             <Setter Property="BorderBrush" Value="#2E2823" />

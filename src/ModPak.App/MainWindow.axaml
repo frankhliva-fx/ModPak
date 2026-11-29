@@ -256,7 +256,15 @@
             </Button>
         </Grid>
 
-        <Grid ColumnDefinitions="*,18,1.2*" Margin="0,0,0,0">
+        <Grid x:Name="PaneGrid" Margin="0,0,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" MinWidth="280" />
+                <ColumnDefinition Width="18" />
+                <ColumnDefinition Width="1.2*" MinWidth="320" />
+            </Grid.ColumnDefinitions>
+            <GridSplitter x:Name="PaneSplitter"
+                          Classes="pane-split"
+                          Grid.Column="1" />
             <Border Classes="card" Grid.Column="0" MinWidth="280" Padding="22,22,22,12">
                 <Grid RowDefinitions="Auto,Auto,*,Auto">
                     <TextBlock Grid.Row="0"
@@ -458,6 +466,7 @@
 
             <TabControl Grid.Column="2"
                         x:Name="MetadataTabs"
+                        MinWidth="320"
                         SelectionChanged="MetadataTabChanged">
                     <TabItem Header="Package">
                     <Grid RowDefinitions="Auto,*,Auto">

@@ -237,6 +237,14 @@ type MainWindow() as self =
         packageSelSlot <- self.FindControl<TextBlock>("PackageSelSlot")
         packageCountSlot <- self.FindControl<TextBlock>("PackageCountSlot")
         packageStatusSlot <- self.FindControl<TextBlock>("PackageStatusSlot")
+        self.ApplyPaneSplit()
+        match self.FindControl<GridSplitter>("PaneSplitter") with
+        | null -> ()
+        | split ->
+            split.AddHandler(
+                InputElement.PointerReleasedEvent,
+                (fun _ _ -> self.RememberPaneSplit()),
+                RoutingStrategies.Bubble)
         self.InitializeScriptEditor()
         if not (isNull codecBox) && codecBox.SelectedIndex < 0 then
             codecBox.SelectedIndex <- 1 // LZ4
@@ -1111,8 +1119,33 @@ type MainWindow() as self =
                 normalWidth <- width
                 normalHeight <- height
 
+    member private self.ApplyPaneSplit() =
+        match self.FindControl<Grid>("PaneGrid") with
+        | null -> ()
+        | grid when grid.ColumnDefinitions.Count >= 3 ->
+            let share = float config.ExplorerShare / 100.0
+            grid.ColumnDefinitions[0].Width <- GridLength(share, GridUnitType.Star)
+            grid.ColumnDefinitions[2].Width <- GridLength(1.0 - share, GridUnitType.Star)
+        | _ -> ()
+
+    member private self.CapturePaneSplit() =
+        match self.FindControl<Grid>("PaneGrid") with
+        | null -> ()
+        | grid when grid.ColumnDefinitions.Count >= 3 ->
+            let left = grid.ColumnDefinitions[0].ActualWidth
+            let right = grid.ColumnDefinitions[2].ActualWidth
+            let total = left + right
+            if total > 1.0 then
+                config.ExplorerShare <- int (round (left / total * 100.0))
+        | _ -> ()
+
+    member private self.RememberPaneSplit() =
+        self.CapturePaneSplit()
+        config.Save()
+
     member private self.RememberState() =
         self.NoteSize()
+        self.CapturePaneSplit()
         config.WindowState <-
             match self.WindowState with
             | WindowState.Minimized -> "Minimized"
@@ -1147,8 +1180,7 @@ type MainWindow() as self =
             | None -> ()
 
     member private self.RefreshPaneStatusSlots() =
-        let diskSel =
-            if isNull diskList then 0 else diskList.SelectedItems.Count
+        let diskSel = self.LiveSelectedDiskRows() |> List.length
         let itemCount (box: ListBox) =
             if isNull box then 0 else box.ItemCount
         let diskCount = itemCount diskList
@@ -2161,6 +2193,8 @@ type MainWindow() as self =
             config.AddFileFolder <- full
             config.Save()
         self.RefreshDiskExplorer()
+        if not (isNull diskList) then
+            diskList.UnselectAll()
 
     member private self.SelectedDiskItem() : FileListItem option =
         if isNull diskList || isNull diskList.SelectedItem then
@@ -2182,20 +2216,35 @@ type MainWindow() as self =
         with _ ->
             false
 
-    /// Selected Explorer items: files and folders (not `..`, not drive roots).
-    member private self.SelectedDiskRoots() : string list =
+    /// Selected rows that are still in the list. Ignores a folder left selected after opening it.
+    member private self.LiveSelectedDiskRows() : FileListItem list =
         if isNull diskList then
             []
         else
+            let current =
+                match diskList.ItemsSource with
+                | :? seq<FileListItem> as rows ->
+                    Some(rows |> Seq.map (fun row -> row.PathKey.ToLowerInvariant()) |> Set.ofSeq)
+                | _ -> None
             [
                 for item in diskList.SelectedItems do
                     match item with
-                    | :? FileListItem as row when not row.IsParent ->
-                        if (File.Exists row.PathKey || Directory.Exists row.PathKey)
-                           && not (self.IsDriveRoot row.PathKey) then
-                            yield row.PathKey
+                    | :? FileListItem as row ->
+                        match current with
+                        | None -> yield row
+                        | Some keys when keys.Contains(row.PathKey.ToLowerInvariant()) -> yield row
+                        | Some _ -> ()
                     | _ -> ()
             ]
+
+    /// Selected Explorer items: files and folders (not `..`, not drive roots).
+    member private self.SelectedDiskRoots() : string list =
+        self.LiveSelectedDiskRows()
+        |> List.filter (fun row ->
+            not row.IsParent
+            && (File.Exists row.PathKey || Directory.Exists row.PathKey)
+            && not (self.IsDriveRoot row.PathKey))
+        |> List.map (fun row -> row.PathKey)
 
     member private self.SelectedDiskFilePaths() : string list =
         self.SelectedDiskRoots()
