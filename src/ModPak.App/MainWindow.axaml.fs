@@ -2639,6 +2639,21 @@ type MainWindow() as self =
         elif r = "" then cwd
         else cwd + "/" + r
 
+    /// Drop the open package folder so export lands like Total Commander:
+    /// `Cloud/Hetzner.com/passwords.txt` → `passwords.txt` while that folder is open.
+    member private self.PackageExportRelative(rel: string, cwd: string) =
+        let p = Pathing.normalize rel
+        let d = Pathing.normalize cwd
+        if d = "" then
+            p
+        elif String.Equals(p, d, StringComparison.OrdinalIgnoreCase) then
+            let slash = p.LastIndexOf('/')
+            if slash < 0 then p else p.Substring(slash + 1)
+        elif p.StartsWith(d + "/", StringComparison.OrdinalIgnoreCase) then
+            p.Substring(d.Length + 1)
+        else
+            p
+
     /// Expand selected files/folders into (fullPath, packageRelativePath, emptyDirKeep).
     member private self.CollectDiskTreeFiles(roots: string list) : (string * string * bool) list =
         let acc = ResizeArray<string * string * bool>()
@@ -4839,12 +4854,18 @@ type MainWindow() as self =
         with error ->
             Error (Io error.Message)
 
-    member private self.CopyPackageKeysToExplorer(fileKeys: string list) =
+    member private self.CopyPackageKeysToExplorer(fileKeys: string list, ?relativeToCurrentFolder: bool) =
         match diskDir with
         | None -> self.Show("Open a folder in Explorer first.", muteBrush)
         | Some target when not (Directory.Exists target) ->
             self.Show("Open a folder in Explorer first.", muteBrush)
-        | Some target -> self.StartPackageExport(fileKeys, target, false, [])
+        | Some target ->
+            self.StartPackageExport(
+                fileKeys,
+                target,
+                false,
+                [],
+                defaultArg relativeToCurrentFolder true)
 
     member private self.UnpackPackage(_: obj, _: RoutedEventArgs) =
         let entryKeys = self.SelectedEntryPathKeys()
@@ -4855,7 +4876,7 @@ type MainWindow() as self =
             self.CopyPackageKeysToExplorer selected
 
     member private self.UnpackAllPackage(_: obj, _: RoutedEventArgs) =
-        self.CopyPackageKeysToExplorer(self.AllUnpackPathKeys())
+        self.CopyPackageKeysToExplorer(self.AllUnpackPathKeys(), relativeToCurrentFolder = false)
 
     member private self.ValidatePackage(_: obj, _: RoutedEventArgs) =
         match package, packagePath with
@@ -4994,7 +5015,8 @@ type MainWindow() as self =
             fileKeys: string list,
             target: string,
             moveMode: bool,
-            removeKeys: string list
+            removeKeys: string list,
+            relativeToCurrentFolder: bool
         ) =
         if package.IsNone && pendingPaths.IsEmpty then
             self.Show("Open a package or add files first.", muteBrush)
@@ -5019,11 +5041,16 @@ type MainWindow() as self =
             if rows.IsEmpty then
                 self.Show("Nothing to copy.", muteBrush)
             else
+                let exportCwd =
+                    if relativeToCurrentFolder then Pathing.normalize explorerDir else ""
                 let shownOf (rel: string) isKeep =
-                    if isKeep && rel.EndsWith("/.keep", StringComparison.OrdinalIgnoreCase) then
-                        rel.Substring(0, rel.Length - 6)
+                    let exported = self.PackageExportRelative(rel, exportCwd)
+                    if isKeep && exported.EndsWith("/.keep", StringComparison.OrdinalIgnoreCase) then
+                        exported.Substring(0, exported.Length - 6)
+                    elif isKeep && String.Equals(exported, ".keep", StringComparison.OrdinalIgnoreCase) then
+                        ""
                     else
-                        rel
+                        exported
                 let logItems = ObservableCollection<string>()
                 for rel, _, isKeep in rows do
                     logItems.Add(shownOf rel isKeep)
@@ -5189,7 +5216,7 @@ type MainWindow() as self =
                 dialog.ShowDialog(self) |> ignore
 
     member private self.DropPackagePathsOnDisk(keys: string list, target: string) =
-        self.StartPackageExport(keys, target, false, [])
+        self.StartPackageExport(keys, target, false, [], true)
 
     member private self.TransferPackageSelectionToDisk(moveMode: bool) =
         let selected = self.SelectedUnpackPathKeys()
@@ -5204,11 +5231,8 @@ type MainWindow() as self =
             | Some target when not (Directory.Exists target) ->
                 self.Show("Open a folder in Explorer first.", muteBrush)
             | Some target ->
-                self.StartPackageExport(
-                    selected,
-                    target,
-                    moveMode,
-                    if moveMode then entryKeys else [])
+                let removeKeys = if moveMode then entryKeys else []
+                self.StartPackageExport(selected, target, moveMode, removeKeys, true)
 
     /// True once per click. PointerPressed and Click both reach these handlers.
     member private self.AcceptFn() =
