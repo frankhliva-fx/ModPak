@@ -7,7 +7,7 @@ open Tomlyn.Model
 
 type ConfigReader() =
     let appData = Environment.GetFolderPath Environment.SpecialFolder.ApplicationData
-    let dir = Path.Combine(appData, "Kingston", "ModPak")
+    let dir = Path.Combine(appData, "Kyro", "ModPak")
     let file = Path.Combine(dir, "settings.toml")
 
     let same (left: string) (right: string) =

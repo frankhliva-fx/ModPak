@@ -1,6 +1,6 @@
 # MODPAK64 — Format Specification
 
-Binary container for Kingston CMS modules (**`.mpx`** extension).
+Binary container for Kyro CMS modules (**`.mpx`** extension).
 
 Inspired by IFF (FourCC chunks) and WAD (directory at the end of the file).
 

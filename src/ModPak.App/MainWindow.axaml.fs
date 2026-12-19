@@ -1204,7 +1204,7 @@ type MainWindow() as self =
         else
             Dispatcher.UIThread.Post(System.Action(apply))
 
-    /// Kingston Studio-style blue question mark disc.
+    /// Kyro Studio-style blue question mark disc.
     member private self.DialogQuestionMark() =
         let disc =
             Ellipse(

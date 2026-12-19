@@ -1,6 +1,6 @@
 # ModPak
 
-F# library and Avalonia desktop application for packaging Kingston CMS modules into the **MODPAK64** binary container (`.mpx` extension).
+F# library and Avalonia desktop application for packaging Kyro CMS modules into the **MODPAK64** binary container (`.mpx` extension).
 
 **Format Specification:** [Specification.md](Specification.md)
 
@@ -50,7 +50,7 @@ Low-level IO: `Mp64` module (`readBytes` / `writeBytes` / `writeFile`).
 
 ## App Settings
 
-`%AppData%\Kingston\ModPak\settings.toml`
+`%AppData%\Kyro\ModPak\settings.toml`
 
 Last dialog directories and session paths are stored independently — opening an `.mpx` file does not overwrite the Add files path and vice versa.
 
