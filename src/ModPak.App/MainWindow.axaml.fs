@@ -60,6 +60,17 @@ type private ScriptListRow =
       Label: string
       Icon: IImage }
 
+/// Temp extract opened from the package; watcher writes editor saves back into memory.
+type private OpenedPackageEdit =
+    { mutable PathKey: string
+      TempFile: string
+      TempRoot: string
+      Watcher: FileSystemWatcher
+      mutable LastCrc: uint32
+      Gate: obj
+      mutable Debounce: CancellationTokenSource
+      mutable Stopped: bool }
+
 type MainWindow() as self =
     inherit Window()
 
@@ -130,6 +141,8 @@ type MainWindow() as self =
     let mutable fileCodecs: Map<string, byte> = Map.empty
     /// Staging relative path (lower) -> renamed relative path.
     let mutable pendingRenames: Map<string, string> = Map.empty
+    /// Temp path (lower) -> file opened from the package for external edit.
+    let openedPackageEdits = ConcurrentDictionary<string, OpenedPackageEdit>(StringComparer.OrdinalIgnoreCase)
     /// Virtual package cwd (`""` = root, `"sql/schema"` = nested).
     let mutable explorerDir = ""
     /// Windows Explorer cwd. `None` = drive list; `Some path` = folder.
@@ -283,6 +296,7 @@ type MainWindow() as self =
             if event.Property = Window.WindowStateProperty then
                 self.RememberState())
         self.Closing.Add(fun e -> self.OnMainWindowClosing e)
+        self.Closed.Add(fun _ -> self.StopOpenedPackageEdits())
         self.Opened.Add(fun _ -> self.HandleStartupPackage() |> ignore)
 
     member private self.BoxText(box: TextBox) =
@@ -1423,6 +1437,7 @@ type MainWindow() as self =
 
     member private self.TrySaveForClose() : Task<bool> =
         task {
+            self.FlushOpenedPackageEdits() |> ignore
             if packingInProgress then
                 return false
             elif not (self.CanSavePackage()) then
@@ -1484,6 +1499,7 @@ type MainWindow() as self =
         || self.IncludeManifest()
 
     member private self.ClearOpenPackage() =
+        self.StopOpenedPackageEdits()
         pendingPaths <- []
         pendingRenames <- Map.empty
         package <- None
@@ -1509,6 +1525,7 @@ type MainWindow() as self =
 
     member private self.ClosePackage(_: obj, _: RoutedEventArgs) =
         async {
+            self.FlushOpenedPackageEdits() |> ignore
             if not (self.HasOpenPackage()) then
                 self.Show("No package is open.", muteBrush)
             elif self.CanSavePackage() then
@@ -1536,6 +1553,7 @@ type MainWindow() as self =
     member private self.OnMainWindowClosing(e: WindowClosingEventArgs) =
         self.PersistMetadataUi()
         self.RememberState()
+        self.FlushOpenedPackageEdits() |> ignore
         if allowClose || not (self.CanSavePackage()) then
             ()
         elif closePromptInFlight then
@@ -3489,6 +3507,220 @@ type MainWindow() as self =
         with error ->
             self.Show(error.Message, errBrush)
 
+    member private self.TryReadOpenedBytes(path: string) : byte[] option =
+        let rec loop attempt =
+            try
+                if not (File.Exists path) then
+                    None
+                else
+                    use stream =
+                        new FileStream(
+                            path,
+                            FileMode.Open,
+                            FileAccess.Read,
+                            FileShare.ReadWrite ||| FileShare.Delete)
+                    use buffer = new MemoryStream()
+                    stream.CopyTo buffer
+                    Some(buffer.ToArray())
+            with
+            | :? IOException
+            | :? UnauthorizedAccessException when attempt < 10 ->
+                Thread.Sleep(40 + attempt * 40)
+                loop (attempt + 1)
+            | _ -> None
+        loop 0
+
+    member private self.StopOpenedPackageEdit(session: OpenedPackageEdit) =
+        session.Stopped <- true
+        lock session.Gate (fun () ->
+            if not (isNull session.Debounce) then
+                try
+                    session.Debounce.Cancel()
+                with _ ->
+                    ()
+                try
+                    session.Debounce.Dispose()
+                with _ ->
+                    ()
+                session.Debounce <- null)
+        try
+            session.Watcher.EnableRaisingEvents <- false
+            session.Watcher.Dispose()
+        with _ ->
+            ()
+
+    member private self.StopOpenedPackageEdits() =
+        for KeyValue(_, session) in openedPackageEdits do
+            self.StopOpenedPackageEdit session
+        openedPackageEdits.Clear()
+
+    member private self.DropOpenedPackageEdits(selected: string list) =
+        let drop =
+            openedPackageEdits
+            |> Seq.choose (fun kv ->
+                if self.PathMatchesSelection(kv.Value.PathKey, selected) then
+                    Some kv.Key
+                else
+                    None)
+            |> Seq.toList
+        for key in drop do
+            match openedPackageEdits.TryRemove key with
+            | true, session -> self.StopOpenedPackageEdit session
+            | _ -> ()
+
+    member private self.RemapOpenedPackageEdits(oldPath: string, newPath: string) =
+        for KeyValue(_, session) in openedPackageEdits do
+            if self.PathIsUnder(session.PathKey, oldPath) then
+                session.PathKey <- self.ReplaceDirPrefix(session.PathKey, oldPath, newPath)
+
+    /// Returns true when the in-memory package entry was replaced with temp bytes.
+    member private self.ApplyOpenedPackageBytes(session: OpenedPackageEdit, bytes: byte[], quiet: bool) =
+        if session.Stopped then
+            false
+        else
+            let crc = Hash.crc32 bytes
+            if crc = session.LastCrc then
+                false
+            else
+                match package with
+                | None -> false
+                | Some pkg ->
+                    let key = Pathing.normalize session.PathKey
+                    match
+                        pkg.Entries
+                        |> List.tryFind (fun entry ->
+                            String.Equals(
+                                Pathing.normalize entry.RelativePath,
+                                key,
+                                StringComparison.OrdinalIgnoreCase))
+                    with
+                    | None -> false
+                    | Some entry ->
+                        if
+                            entry.Bytes.Length = bytes.Length
+                            && Hash.crc32 entry.Bytes = crc
+                            && entry.Bytes = bytes
+                        then
+                            session.LastCrc <- crc
+                            false
+                        else
+                            let nextEntry =
+                                { entry with
+                                    Bytes = bytes
+                                    Meta = FileMetas.ofFilePath session.TempFile bytes
+                                    Mime = Mime.ofPath key }
+                            let nextEntries =
+                                pkg.Entries
+                                |> List.map (fun item ->
+                                    if
+                                        String.Equals(
+                                            Pathing.normalize item.RelativePath,
+                                            key,
+                                            StringComparison.OrdinalIgnoreCase)
+                                    then
+                                        nextEntry
+                                    else
+                                        item)
+                            package <- Some { pkg with Entries = nextEntries }
+                            session.LastCrc <- crc
+                            self.MarkDirty()
+                            self.RefreshAfterEntryEdit()
+                            if not quiet then
+                                self.Show(
+                                    $"Updated {Path.GetFileName key} in package — Save to write the archive.",
+                                    okBrush)
+                            true
+
+    member private self.ApplyOpenedPackageEdit(session: OpenedPackageEdit, quiet: bool) =
+        if session.Stopped then
+            false
+        else
+            match self.TryReadOpenedBytes session.TempFile with
+            | None -> false
+            | Some bytes -> self.ApplyOpenedPackageBytes(session, bytes, quiet)
+
+    member private self.FlushOpenedPackageEdits() =
+        let mutable changed = false
+        for KeyValue(_, session) in openedPackageEdits do
+            if self.ApplyOpenedPackageEdit(session, true) then
+                changed <- true
+        changed
+
+    member private self.ScheduleOpenedPackageEdit(session: OpenedPackageEdit) =
+        if session.Stopped then
+            ()
+        else
+            lock session.Gate (fun () ->
+                if not (isNull session.Debounce) then
+                    try
+                        session.Debounce.Cancel()
+                    with _ ->
+                        ()
+                    try
+                        session.Debounce.Dispose()
+                    with _ ->
+                        ()
+                let cts = new CancellationTokenSource()
+                session.Debounce <- cts
+                ignore (
+                    Task.Run(fun () ->
+                        try
+                            Task.Delay(450, cts.Token).Wait()
+                            if not cts.IsCancellationRequested && not session.Stopped then
+                                match self.TryReadOpenedBytes session.TempFile with
+                                | None -> ()
+                                | Some bytes ->
+                                    Dispatcher.UIThread.Post(fun () ->
+                                        self.ApplyOpenedPackageBytes(session, bytes, false) |> ignore)
+                        with
+                        | :? AggregateException
+                        | :? OperationCanceledException -> ())))
+
+    member private self.WatchOpenedPackageFile(pathKey: string, tempFile: string, tempRoot: string) =
+        let full = Path.GetFullPath tempFile
+        let dir = Path.GetDirectoryName full
+        let name = Path.GetFileName full
+        if String.IsNullOrWhiteSpace dir || String.IsNullOrWhiteSpace name then
+            ()
+        else
+            let initialCrc =
+                match self.TryReadOpenedBytes full with
+                | Some bytes -> Hash.crc32 bytes
+                | None -> 0u
+            let watcher =
+                new FileSystemWatcher(
+                    dir,
+                    name,
+                    NotifyFilter =
+                        (NotifyFilters.LastWrite
+                         ||| NotifyFilters.Size
+                         ||| NotifyFilters.FileName
+                         ||| NotifyFilters.CreationTime),
+                    EnableRaisingEvents = false,
+                    IncludeSubdirectories = false)
+            let session =
+                { PathKey = Pathing.normalize pathKey
+                  TempFile = full
+                  TempRoot = tempRoot
+                  Watcher = watcher
+                  LastCrc = initialCrc
+                  Gate = obj ()
+                  Debounce = null
+                  Stopped = false }
+            let onChange (_: FileSystemEventArgs) = self.ScheduleOpenedPackageEdit session
+            watcher.Changed.Add onChange
+            watcher.Created.Add onChange
+            watcher.Renamed.Add(fun e ->
+                if
+                    String.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase)
+                    || String.Equals(e.OldName, name, StringComparison.OrdinalIgnoreCase)
+                then
+                    onChange e)
+            watcher.Deleted.Add(fun _ -> self.ScheduleOpenedPackageEdit session)
+            watcher.Error.Add(fun _ -> ())
+            openedPackageEdits.[full.ToLowerInvariant()] <- session
+            watcher.EnableRaisingEvents <- true
+
     member private self.EnsureMenuItemRefs() =
         if isNull openMenuItem then
             openMenuItem <- self.FindControl<MenuItem>("OpenMenuItem")
@@ -3698,6 +3930,7 @@ type MainWindow() as self =
                             | None -> ()
                             if self.PathIsUnder(explorerDir, oldPath) then
                                 explorerDir <- self.ReplaceDirPrefix(explorerDir, oldPath, nextPath)
+                            self.RemapOpenedPackageEdits(oldPath, nextPath)
                             self.RefreshAfterEntryEdit()
                             self.Show($"Renamed folder to {nextPath}", okBrush)
                             self.MarkDirty()
@@ -3736,6 +3969,7 @@ type MainWindow() as self =
                                             e)
                                 package <- Some { pkg with Entries = entries }
                             | None -> ()
+                            self.RemapOpenedPackageEdits(oldPath, nextPath)
                             self.RefreshAfterEntryEdit()
                             self.Show($"Renamed to {nextPath}", okBrush)
                             self.MarkDirty()
@@ -3792,6 +4026,7 @@ type MainWindow() as self =
         | None -> ()
         if pendingPaths.IsEmpty && package.IsNone then
             explorerDir <- ""
+        self.DropOpenedPackageEdits selected
         self.RefreshAfterEntryEdit()
         self.MarkDirty()
         removed
@@ -3824,6 +4059,7 @@ type MainWindow() as self =
             |> ignore
 
     member private self.NewPackage(_: obj, _: RoutedEventArgs) =
+        self.StopOpenedPackageEdits()
         pendingPaths <- []
         pendingRenames <- Map.empty
         package <- None
@@ -3897,6 +4133,7 @@ type MainWindow() as self =
                             let target =
                                 Path.Combine(tempRoot, pathKey.Replace('/', Path.DirectorySeparatorChar))
                             if File.Exists target then
+                                self.WatchOpenedPackageFile(pathKey, target, tempRoot)
                                 self.ShellOpen target
                             else
                                 self.Show($"Could not prepare {pathKey}.", errBrush)
@@ -4248,6 +4485,7 @@ type MainWindow() as self =
                                         e)
                             package <- Some { pkg with Entries = nextEntries }
                             self.RemapFileCodecs(pathKey, nextPath)
+                            self.RemapOpenedPackageEdits(pathKey, nextPath)
                             self.MarkDirty()
                             self.RefreshAfterEntryEdit()
                             self.Show($"Renamed to {nextPath}", okBrush)
@@ -4258,6 +4496,7 @@ type MainWindow() as self =
                                     .Remove(self.CodecKey pathKey)
                                     .Add(self.CodecKey pathKey, nextPath)
                             self.RemapFileCodecs(pathKey, nextPath)
+                            self.RemapOpenedPackageEdits(pathKey, nextPath)
                             self.MarkDirty()
                             self.RefreshAfterEntryEdit()
                             self.Show($"Renamed to {nextPath}", okBrush)
@@ -4341,6 +4580,7 @@ type MainWindow() as self =
             suppressManifestPersist <- false
 
     member private self.ShowPackage(path: string option, next: ModPakPackage) =
+        self.StopOpenedPackageEdits()
         pendingPaths <- []
         pendingRenames <- Map.empty
         explorerDir <- ""
@@ -4508,6 +4748,7 @@ type MainWindow() as self =
     /// Snapshot on the UI thread, compress and write on a worker, show progress.
     member private self.StartPackageSave(output: string, pak: bool) : Task<bool> =
         task {
+            self.FlushOpenedPackageEdits() |> ignore
             match self.ApplyCurrentScriptToPackage() with
             | Error msg ->
                 self.Show(msg, errBrush)
@@ -4701,6 +4942,10 @@ type MainWindow() as self =
                                                     bar.Value <- 100.0
                                                     status.Text <- message
                                                     self.Show(message, okBrush)
+                                                    if self.FlushOpenedPackageEdits() then
+                                                        self.Show(
+                                                            "Open file changed during save — Save again to write the archive.",
+                                                            muteBrush)
                                                     dialog.Close())
                             with ex ->
                                 finish false ex.Message errBrush false
@@ -4714,6 +4959,7 @@ type MainWindow() as self =
         }
 
     member private self.SavePackage(_: obj, _: RoutedEventArgs) =
+        self.FlushOpenedPackageEdits() |> ignore
         if packingInProgress then
             ()
         elif not isDirty then
@@ -4770,6 +5016,7 @@ type MainWindow() as self =
                 work |> ignore
 
     member private self.PackPackage(_: obj, _: RoutedEventArgs) =
+        self.FlushOpenedPackageEdits() |> ignore
         if packingInProgress then
             ()
         elif pendingPaths.IsEmpty && package.IsNone && not (self.IncludeManifest()) then
